@@ -40,6 +40,11 @@ with a tested device are welcome.
 Tested on Linux 7.2 with BlueZ 5.87 and Hyprland 0.56 ([Omarchy](https://omarchy.org)).
 The USB-C trackpad needs Linux 6.13 or newer (or a stable kernel with the backport).
 
+**Verified by feel:** scroll detents (Bluetooth and USB), 3-finger grab/drop, the
+workspace-switch commit pulse (Bluetooth), Force Touch and its pulse (Bluetooth and USB).
+**Wired but not yet confirmed in a run:** the fullscreen pulse (the event was observed),
+window-move, floating, scratchpad and other-monitor pulses, and commit pulses over USB.
+
 ## How it works
 
 ```
@@ -56,8 +61,8 @@ The USB-C trackpad needs Linux 6.13 or newer (or a stable kernel with the backpo
   A udev `uaccess` rule gives your session access. It reloads its config live, so tuning
   needs no restart and no root.
 - **force-touchd** stays the only source of clicks. A libinput quirk tells libinput to
-  ignore the trackpad's own buttons; otherwise every click would arrive twice, once from
-  the device and once from the daemon.
+  ignore the trackpad's own buttons; otherwise the trackpad and the daemon would both
+  emit every click (measured on evdev).
 - udev restarts force-touchd the moment the trackpad connects over Bluetooth or is
   plugged in or unplugged, so the daemon follows it between the two connections.
 
@@ -121,7 +126,7 @@ hl.gesture({ fingers = 4, direction = "horizontal", action = "workspace" })     
 ### Omarchy
 
 - The touchpad switch uses Omarchy's persisted touchpad toggle and its on-screen display.
-  On other desktops it falls back to `hyprctl` and `notify-send`.
+  On other desktops it falls back to `hyprctl` and `notify-send` (untested so far).
 - For the trackpad battery in the bar, the
   [`hl.peripheral_battery`](https://github.com/hlasensky/omarchy-peripheral-battery) plugin
   works. UPower lists the trackpad as a touchpad, so add `"other"` to its device types:
@@ -135,7 +140,7 @@ hl.gesture({ fingers = 4, direction = "horizontal", action = "workspace" })     
 | No haptics over Bluetooth, fine over USB | The daemon was built without the Bluetooth patch. Check `trackpad` shows `mode: Bluetooth (F2 haptic framing)`. |
 | trackpad-feel can't open the device | `getfacl /dev/hidrawN` must list your user with `rw`. Reconnect the trackpad after installing. |
 | No commit pulses | `journalctl --user -u trackpad-feel` should say `hyprland: connected`. |
-| Every click arrives twice | The libinput quirk isn't active: check `/etc/libinput/local-overrides.quirks`, then reconnect the trackpad. |
+| Clicks register twice | The libinput quirk isn't active: check `/etc/libinput/local-overrides.quirks`, then reconnect the trackpad. |
 
 ## Security note
 

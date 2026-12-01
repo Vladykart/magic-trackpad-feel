@@ -9,8 +9,9 @@ Linux 7.2, BlueZ 5.87, Hyprland 0.56 (Omarchy).
   - 2-finger scroll as a virtual detent wheel: works down to ~1 mm/s; detent spacing and
     strength blend with speed (firm and dense when slow, light and sparse when fast)
   - 3-finger window move: grab and drop ticks
-  - Hyprland commit pulses (workspace switch, fullscreen, window moved) gated on a real
-    multi-finger gesture, so keyboard shortcuts never buzz
+  - Hyprland commit pulses gated on a real multi-finger gesture, so keyboard shortcuts
+    never buzz (workspace switch verified by feel; fullscreen, window-move, floating,
+    scratchpad and other-monitor pulses wired, not yet confirmed)
   - live-reload TOML config, hard safety clamps, calibration tools (`ladder`, `measure`, `capture`)
 - `trackpad`: status and settings CLI for force-touchd (validate, install, undo)
 - `magic-trackpad-auto`: built-in touchpad off while an Apple trackpad is connected
