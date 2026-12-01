@@ -1,0 +1,21 @@
+[Unit]
+Description=force-touchd: Force Touch for the Apple Magic Trackpad (LinuxMagicForce)
+Documentation=https://github.com/Eriskii/LinuxMagicForce
+After=bluetooth.target
+Wants=bluetooth.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/force-touchd --config /etc/force-touch-linux/config.toml
+# Exits when the trackpad sleeps/disconnects or is absent. udev restarts it at once on
+# every connect/plug/unplug (99-force-touchd.rules); this retry is only the fallback,
+# backing off 2 s -> 30 s so an absent trackpad does not flood the journal.
+Restart=always
+RestartSec=2s
+RestartSteps=5
+RestartMaxDelaySec=30s
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

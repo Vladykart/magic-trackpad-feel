@@ -1,0 +1,519 @@
+#!/usr/bin/python3 -I
+"""trackpad-feel: natural haptics for the Apple Magic Trackpad (USB-C, 0x0324) on Hyprland.
+
+https://github.com/Vladykart/magic-trackpad-feel  (MIT)
+
+Runs as the desktop user (hidraw access via udev uaccess, 70-magic-trackpad-uaccess.rules).
+force-touchd (root, optional) owns clicks and Force Touch; this helper owns texture haptics.
+
+  trackpad-feel ladder [--soft|--crisp]   numbered single pulses, weakest -> strongest
+  trackpad-feel pulse SS [CC DD]          one pulse (hex bytes: strength, sharp, deep)
+  trackpad-feel measure [seconds]         touch coordinate ranges, report rate, speeds
+  trackpad-feel capture [seconds]         log finger-count changes + Hyprland events
+  trackpad-feel run [--debug]             the haptics engine (systemd user service)
+
+Config (live reload, keeps last good on error): ~/.config/trackpad-feel/config.toml
+"""
+import glob
+import os
+import re
+import select
+import socket
+import sys
+import time
+
+__version__ = "0.1.0"
+
+# ---------------------------------------------------------------- device layer
+BT_ID = "HID_ID=0005:0000004C:00000324"
+USB_ID = "HID_ID=0003:000005AC:00000324"
+RID_TOUCH = bytes([0x85, 0x02])
+RID_HAPTIC = bytes([0x85, 0x53])
+
+# Hard safety limits, independent of any config (LinuxMagicForce README: byte 6 <= 0x20,
+# byte 11 <= 0x40; byte 3 is usable across its range but we stay modest).
+MAX_SS, MAX_CC, MAX_DD = 0x40, 0x20, 0x40
+MIN_PULSE_GAP = 0.025  # never more than 40 pulses/s
+
+
+def _uevent(node):
+    try:
+        return open(f"/sys/class/hidraw/{node}/device/uevent").read()
+    except OSError:
+        return ""
+
+
+def _descriptor(node):
+    try:
+        return open(f"/sys/class/hidraw/{node}/device/report_descriptor", "rb").read()
+    except OSError:
+        return b""
+
+
+def find_device():
+    """Return (transport, input_path, output_path) or None. Prefers USB like force-touchd."""
+    nodes = sorted(os.path.basename(p) for p in glob.glob("/sys/class/hidraw/hidraw*"))
+    usb = [n for n in nodes if USB_ID in _uevent(n)]
+    if usb:
+        out = [n for n in usb if RID_HAPTIC in _descriptor(n)]
+        inp = [n for n in usb if RID_TOUCH in _descriptor(n) and RID_HAPTIC not in _descriptor(n)]
+        if out and inp:
+            return "usb", "/dev/" + inp[0], "/dev/" + out[0]
+    bt = [n for n in nodes if BT_ID in _uevent(n)]
+    if bt:
+        return "bt", "/dev/" + bt[0], "/dev/" + bt[0]
+    return None
+
+
+class Trackpad:
+    def __init__(self):
+        dev = find_device()
+        if not dev:
+            raise OSError("Magic Trackpad (0x0324) not found on Bluetooth or USB")
+        self.transport, self.input_path, self.output_path = dev
+        self.fd_in = os.open(self.input_path, os.O_RDONLY | os.O_NONBLOCK)
+        self.fd_out = self.fd_in if self.output_path == self.input_path else os.open(self.output_path, os.O_WRONLY)
+        if self.fd_out == self.fd_in and self.transport == "bt":
+            os.close(self.fd_in)
+            self.fd_in = self.fd_out = os.open(self.input_path, os.O_RDWR | os.O_NONBLOCK)
+        self.last_pulse = 0.0
+
+    def close(self):
+        for fd in {self.fd_in, self.fd_out}:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def pulse(self, ss, cc=0x01, dd=0x01):
+        """One actuator pulse. Clamped and rate-limited no matter what the caller asks."""
+        now = time.monotonic()
+        if now - self.last_pulse < MIN_PULSE_GAP:
+            return False
+        ss, cc, dd = (max(0, min(int(v), lim)) for v, lim in ((ss, MAX_SS), (cc, MAX_CC), (dd, MAX_DD)))
+        rep = bytearray([0xF2, 0x53, 0x01, ss, 0x78, 0x02, cc, 0x24, 0x30, 0x06, 0x01, dd, 0x18, 0x48, 0x12])
+        if self.transport == "usb":  # split interface: no F2 prefix, byte shuffle as in force-touchd
+            rep = rep[1:]
+            rep[8] = rep[10]
+        os.write(self.fd_out, bytes(rep))
+        self.last_pulse = now
+        return True
+
+
+def _signed(value, bits):
+    value &= (1 << bits) - 1
+    return value - (1 << bits) if value & (1 << (bits - 1)) else value
+
+
+def parse_touches(data):
+    """Decode a multitouch report (ID 0x31, 9 bytes per finger; the layout the Linux
+    hid-magicmouse driver documents). Returns [(id, x, y, pressure)] for fingers down,
+    or None for other reports."""
+    if len(data) >= 9 and data[0] == 0x02 and data[8] == 0x31:
+        data = data[8:]
+    if not data or data[0] != 0x31 or len(data) < 4 or (len(data) - 4) % 9:
+        return None
+    touches = []
+    for i in range(4, len(data), 9):
+        t = data[i:i + 9]
+        x = _signed((t[1] << 8) | t[0], 13)
+        y = -_signed((t[1] >> 5) | (t[2] << 3) | ((t[3] & 0x03) << 11), 13)
+        if t[3] & 0xC0 == 0x80:
+            touches.append((t[8] & 0x0F, x, y, t[7]))
+    return touches
+
+
+def hypr_socket2():
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    run = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    paths = [f"{run}/hypr/{sig}/.socket2.sock"] if sig else []
+    paths += sorted(glob.glob(f"{run}/hypr/*/.socket2.sock"), key=os.path.getmtime, reverse=True)
+    for p in paths:
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(p)
+            s.setblocking(False)
+            return s
+        except OSError:
+            continue
+    return None
+
+
+# ---------------------------------------------------------------- calibration tools
+def cmd_ladder(args):
+    soft = "--crisp" not in args
+    steps = [0x04, 0x06, 0x08, 0x0C, 0x10, 0x16, 0x20, 0x2C]
+    tp = Trackpad()
+    print(f"device: {tp.transport} {tp.output_path}   style: {'soft (sharp/deep 0x01)' if soft else 'crisp (sharp/deep 0x06)'}")
+    input("Rest one finger lightly on the trackpad (do not press), then press ENTER... ")
+    for n, ss in enumerate(steps, 1):
+        print(f"  pulse {n}  (strength 0x{ss:02x})", flush=True)
+        time.sleep(0.5)
+        tp.pulse(ss, 0x01 if soft else 0x06, 0x01 if soft else 0x06)
+        time.sleep(1.3)
+    tp.close()
+
+
+def cmd_pulse(args):
+    vals = [int(a, 16) for a in args] or [0x10]
+    tp = Trackpad()
+    tp.pulse(*vals)
+    print(f"sent pulse {[hex(v) for v in vals]} via {tp.transport}")
+    tp.close()
+
+
+def cmd_measure(args):
+    secs = float(args[0]) if args else 12
+    tp = Trackpad()
+    print(f"device: {tp.transport} {tp.input_path}")
+    input("When ready press ENTER, then: swipe ONE finger from the far LEFT edge to the far RIGHT edge, "
+          "then from the BOTTOM edge to the TOP edge, then do a few slow and fast 2-finger scrolls... ")
+    xs, ys, gaps, speeds = [], [], [], []
+    last_t, prev = None, None
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        r, _, _ = select.select([tp.fd_in], [], [], 0.2)
+        if not r:
+            continue
+        data = os.read(tp.fd_in, 256)
+        touches = parse_touches(data)
+        if touches is None:
+            continue
+        now = time.monotonic()
+        if last_t is not None:
+            gaps.append(now - last_t)
+        last_t = now
+        for _, x, y, _ in touches:
+            xs.append(x); ys.append(y)
+        if len(touches) == 2:
+            cx = sum(t[1] for t in touches) / 2; cy = sum(t[2] for t in touches) / 2
+            if prev and now - prev[0] < 0.05:
+                d = ((cx - prev[1]) ** 2 + (cy - prev[2]) ** 2) ** 0.5
+                speeds.append(d / (now - prev[0]))
+            prev = (now, cx, cy)
+        else:
+            prev = None
+    tp.close()
+    if not xs:
+        print("no touches seen"); return
+    gaps.sort(); speeds.sort()
+    q = lambda a, p: a[min(len(a) - 1, int(len(a) * p))] if a else 0
+    print(f"x range: {min(xs)} .. {max(xs)}  (span {max(xs) - min(xs)})")
+    print(f"y range: {min(ys)} .. {max(ys)}  (span {max(ys) - min(ys)})")
+    print(f"report interval: median {q(gaps, .5) * 1000:.1f} ms, p90 {q(gaps, .9) * 1000:.1f} ms")
+    if speeds:
+        print(f"2-finger speed units/s: p20 {q(speeds, .2):.0f}  median {q(speeds, .5):.0f}  p90 {q(speeds, .9):.0f}  max {speeds[-1]:.0f}")
+
+
+def cmd_capture(args):
+    secs = float(args[0]) if args else 40
+    tp = Trackpad()
+    hs = hypr_socket2()
+    print(f"device: {tp.transport} {tp.input_path}   hyprland socket: {'ok' if hs else 'NOT FOUND'}")
+    input("Press ENTER, then do each slowly with a pause between: 4-finger swipe LEFT, 4-finger swipe RIGHT, "
+          "3-finger MOVE a window, 4-finger UP (fullscreen), 4-finger DOWN... ")
+    t0 = time.monotonic()
+    last_n, buf, moved, start = 0, b"", 0.0, None
+    end = t0 + secs
+    while time.monotonic() < end:
+        fds = [tp.fd_in] + ([hs] if hs else [])
+        r, _, _ = select.select(fds, [], [], 0.2)
+        now = time.monotonic()
+        if tp.fd_in in r:
+            touches = parse_touches(os.read(tp.fd_in, 256))
+            if touches is not None:
+                n = len(touches)
+                if n:
+                    c = (sum(t[1] for t in touches) / n, sum(t[2] for t in touches) / n)
+                    if start is None or n != last_n:
+                        start = c
+                    moved = ((c[0] - start[0]) ** 2 + (c[1] - start[1]) ** 2) ** 0.5
+                if n != last_n:
+                    print(f"{now - t0:7.3f}  fingers {last_n} -> {n}" + (f"   (moved {moved:.0f} units)" if n < last_n else ""), flush=True)
+                    if n == 0:
+                        start = None
+                    last_n = n
+        if hs and hs in r:
+            try:
+                chunk = hs.recv(4096)
+            except BlockingIOError:
+                chunk = b""
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                ev = line.decode(errors="replace")
+                if not ev.startswith(("activewindow>>", "activewindowv2>>", "windowtitle")):
+                    print(f"{now - t0:7.3f}  HYPR {ev[:90]}", flush=True)
+    tp.close()
+
+
+# ---------------------------------------------------------------- feel engine
+import tomllib
+
+CONFIG_PATH = os.path.expanduser("~/.config/trackpad-feel/config.toml")
+DEFAULTS = {
+    "units_per_mm": 46.0,          # hid-magicmouse trackpad geometry (~7600 units / 160 mm)
+    "scroll": {
+        "enabled": True,
+        "spacing_slow_mm": 2.5,    # detent spacing when scrolling slowly
+        "spacing_fast_mm": 7.0,    # detents spread out when fast (no buzz)
+        "speed_slow_mm_s": 12.0,   # at or below this: full "slow" feel
+        "speed_fast_mm_s": 90.0,   # at or above this: full "fast" feel
+        "strength_slow": 0x10,     # distinct, slightly firmer detent
+        "strength_fast": 0x08,     # lighter when flying through
+        "sharp": 0x01,
+        "deep": 0x01,
+        "max_pressure": 60,        # pressing (2-finger click) never ticks
+    },
+    "gesture": {
+        "enabled": True,
+        "engage_mm": 4.0,          # 3/4 fingers must travel this far to count as a gesture
+        "grab_strength": 0x0C,     # 3-finger window move: picked up
+        "drop_strength": 0x10,     # 3-finger window move: set down
+        "commit_strength": 0x1A,   # Hyprland actually switched workspace / fullscreen
+        "commit_sharp": 0x06,
+        "commit_deep": 0x06,
+        "toggle_strength": 0x12,   # float toggle / scratchpad
+        "gate_ms": 400,            # commit pulses only within this time after a real gesture
+    },
+}
+
+
+def _merge(base, over):
+    out = dict(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            out[k] = _merge(base[k], v)
+        elif k in base:
+            out[k] = v
+        else:
+            raise ValueError(f"unknown key: {k}")
+    return out
+
+
+class Config:
+    def __init__(self):
+        self.data, self.mtime, self.error = DEFAULTS, None, None
+        self.reload(force=True)
+
+    def reload(self, force=False):
+        try:
+            m = os.path.getmtime(CONFIG_PATH)
+        except OSError:
+            m = None
+        if not force and m == self.mtime:
+            return False
+        self.mtime = m
+        if m is None:
+            self.data = DEFAULTS
+            return True
+        try:
+            with open(CONFIG_PATH, "rb") as f:
+                self.data = _merge(DEFAULTS, tomllib.load(f))
+            self.error = None
+            print("config loaded", flush=True)
+        except Exception as e:  # keep the last good config
+            self.error = str(e)
+            print(f"config error (keeping previous): {e}", flush=True)
+        return True
+
+    def __getitem__(self, k):
+        return self.data[k]
+
+
+def _lerp(a, b, t):
+    return a + (b - a) * t
+
+
+class ScrollDetents:
+    """A virtual detent wheel: clicks at fixed spatial intervals from an anchor, at any speed.
+
+    Movement is judged over the whole distance since the last detent (not per report), so a
+    very slow scroll accumulates into detents instead of being lost in per-report noise."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.ids = None
+        self.anchor = None      # centroid at the last detent
+        self.spread0 = 0.0      # finger spread at the last detent (pinch detection)
+        self.prev = None        # (time, centroid) for the speed estimate
+        self.speed = 0.0
+
+    @staticmethod
+    def _spread(pos):
+        (ax, ay), (bx, by) = pos
+        return ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
+
+    def feed(self, cfg, upm, touches, now, tp, debug=False):
+        sc = cfg["scroll"]
+        if not sc["enabled"] or len(touches) != 2 or max(t[3] for t in touches) > sc["max_pressure"]:
+            self.reset()
+            return
+        touches = sorted(touches)
+        ids = (touches[0][0], touches[1][0])
+        pos = [(t[1], t[2]) for t in touches]
+        c = ((pos[0][0] + pos[1][0]) / 2, (pos[0][1] + pos[1][1]) / 2)
+        spread = self._spread(pos)
+        if ids != self.ids:
+            self.ids, self.anchor, self.spread0, self.prev, self.speed = ids, c, spread, (now, c), 0.0
+            return
+        pt, pc = self.prev
+        dt = max(now - pt, 1e-3)
+        inst = ((c[0] - pc[0]) ** 2 + (c[1] - pc[1]) ** 2) ** 0.5 / dt
+        self.speed += (inst - self.speed) * min(1.0, dt / 0.06)   # ~60 ms smoothing
+        self.prev = (now, c)
+        dx, dy = c[0] - self.anchor[0], c[1] - self.anchor[1]
+        dist = (dx * dx + dy * dy) ** 0.5
+        # Pinch/zoom: the spread changes more than the centre moves -> not a scroll, no detents.
+        dspread = abs(spread - self.spread0)
+        if dspread > 1.0 * upm and dspread > 0.6 * dist:
+            self.anchor, self.spread0 = c, spread
+            return
+        v_mm = self.speed / upm
+        t = (v_mm - sc["speed_slow_mm_s"]) / max(1e-6, sc["speed_fast_mm_s"] - sc["speed_slow_mm_s"])
+        t = max(0.0, min(1.0, t))
+        t = t * t * (3 - 2 * t)              # smoothstep
+        spacing = _lerp(sc["spacing_slow_mm"], sc["spacing_fast_mm"], t) * upm
+        if dist >= spacing:
+            strength = round(_lerp(sc["strength_slow"], sc["strength_fast"], t))
+            if tp.pulse(strength, sc["sharp"], sc["deep"]) and debug:
+                print(f"detent v={v_mm:5.1f}mm/s spacing={spacing / upm:.1f}mm strength=0x{strength:02x}", flush=True)
+            k = spacing / dist                # advance the anchor one detent toward the fingers
+            self.anchor = (self.anchor[0] + dx * k, self.anchor[1] + dy * k)
+            self.spread0 = spread
+
+
+class Gestures:
+    """3/4-finger gestures: grab/drop ticks (a 3-finger move has no Hyprland event) and the
+    gate that allows Hyprland commit pulses only right after a real multi-finger gesture."""
+
+    def __init__(self):
+        self.start, self.count, self.kind, self.engaged, self.last_engaged = None, 0, 0, False, -1e9
+
+    def feed(self, cfg, upm, touches, now, tp, debug=False):
+        g = cfg["gesture"]
+        n = len(touches)
+        if n >= 3 and not self.engaged:
+            c = (sum(t[1] for t in touches) / n, sum(t[2] for t in touches) / n)
+            if self.start is None or n != self.count:
+                self.start, self.count = c, n
+            elif ((c[0] - self.start[0]) ** 2 + (c[1] - self.start[1]) ** 2) ** 0.5 >= g["engage_mm"] * upm:
+                self.engaged, self.kind = True, n
+                if g["enabled"] and n == 3:
+                    tp.pulse(g["grab_strength"])
+                    debug and print("gesture: 3-finger grab", flush=True)
+        if self.engaged:
+            self.last_engaged = now
+            if n <= 1:   # fingers lifted (they come off one by one)
+                if g["enabled"] and self.kind == 3:
+                    tp.pulse(g["drop_strength"], 0x01, 0x06)
+                    debug and print("gesture: 3-finger drop", flush=True)
+                self.engaged, self.kind = False, 0
+        if n < 3 and not self.engaged:
+            self.start, self.count = None, 0
+
+    def recent(self, cfg, now):
+        return self.engaged or (now - self.last_engaged) * 1000 <= cfg["gesture"]["gate_ms"]
+
+
+HYPR_EVENTS = {  # event -> (strength key, sharp key or value, deep key or value)
+    "workspacev2": ("commit_strength", "commit_sharp", "commit_deep"),
+    "fullscreen": ("commit_strength", "commit_sharp", "commit_deep"),
+    "movewindowv2": ("commit_strength", "commit_sharp", "commit_deep"),
+    "changefloatingmode": ("toggle_strength", 0x01, 0x06),
+    "activespecial": ("toggle_strength", 0x01, 0x06),
+    "focusedmonv2": ("toggle_strength", 0x01, 0x06),
+}
+
+
+def cmd_run(args):
+    debug = "--debug" in args
+    cfg = Config()
+    scroll, gest = ScrollDetents(), Gestures()
+    tp, hs, buf = None, None, b""
+    last_cfg_check = last_scan = last_hypr = 0.0
+    print("trackpad-feel running", flush=True)
+    while True:
+        now = time.monotonic()
+        if now - last_cfg_check > 1.0:
+            cfg.reload()
+            last_cfg_check = now
+        if tp is None and now - last_scan > 2.0:
+            last_scan = now
+            try:
+                tp = Trackpad()
+                print(f"trackpad: {tp.transport} in={tp.input_path} out={tp.output_path}", flush=True)
+                scroll.reset()
+            except OSError:
+                tp = None
+        if hs is None and now - last_hypr > 3.0:
+            last_hypr = now
+            hs = hypr_socket2()
+            buf = b""
+            if hs:
+                print("hyprland: connected", flush=True)
+        fds = ([tp.fd_in] if tp else []) + ([hs] if hs else [])
+        try:
+            r, _, _ = select.select(fds, [], [], 0.5) if fds else (time.sleep(0.5) or ([], [], []))
+        except (OSError, ValueError):
+            r = []
+        now = time.monotonic()
+        if tp and tp.fd_in in r:
+            try:
+                data = os.read(tp.fd_in, 256)
+                touches = parse_touches(data)
+                if touches is not None:
+                    upm = cfg["units_per_mm"]
+                    gest.feed(cfg, upm, touches, now, tp, debug)
+                    if not gest.engaged:
+                        scroll.feed(cfg, upm, touches, now, tp, debug)
+            except OSError as e:
+                print(f"trackpad lost ({e}); rescanning", flush=True)
+                tp.close()
+                tp = None
+        if hs and hs in r:
+            try:
+                chunk = hs.recv(4096)
+            except BlockingIOError:
+                chunk = None
+            except OSError:
+                chunk = b""
+            if chunk == b"":
+                print("hyprland: disconnected", flush=True)
+                hs.close()
+                hs = None
+            elif chunk:
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    name = line.split(b">>", 1)[0].decode(errors="replace")
+                    spec = HYPR_EVENTS.get(name)
+                    if spec and tp and cfg["gesture"]["enabled"] and gest.recent(cfg, now):
+                        g = cfg["gesture"]
+                        val = lambda x: g[x] if isinstance(x, str) else x
+                        tp.pulse(val(spec[0]), val(spec[1]), val(spec[2]))
+                        debug and print(f"commit: {name}", flush=True)
+
+
+def main():
+    cmd, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else ("help", [])
+    if cmd in ("--version", "version"):
+        print(f"trackpad-feel {__version__}")
+    elif cmd == "ladder":
+        cmd_ladder(args)
+    elif cmd == "pulse":
+        cmd_pulse(args)
+    elif cmd == "measure":
+        cmd_measure(args)
+    elif cmd == "capture":
+        cmd_capture(args)
+    elif cmd == "run":
+        cmd_run(args)
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()

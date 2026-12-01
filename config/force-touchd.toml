@@ -1,0 +1,13 @@
+# force-touchd (LinuxMagicForce) settings used by magic-trackpad-feel.
+# Partial config: every key not listed here keeps the daemon's built-in default.
+# Install/change with:  trackpad apply   (validates with --dry-run first)
+
+[input]
+force_button = "right"     # what a firm press (Force Click) emits: left | right | middle | none
+pending_left_ms = 450.0    # a firm press within this window replaces the left click
+
+[haptics.force]
+down_byte3 = 0x22          # force-click pulse strength (stronger than a normal click)
+
+[drag_haptics]
+enabled = false            # scroll texture comes from trackpad-feel instead

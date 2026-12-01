@@ -1,0 +1,119 @@
+#!/bin/bash
+# magic-trackpad-auto: turn the built-in touchpad off while an Apple trackpad
+# (Magic Trackpad, USB or Bluetooth) is connected, and back on when it leaves.
+#
+# Detection is by udev data, not device names: an Apple trackpad is any touchpad with
+# USB vendor 05ac or Bluetooth vendor 004c; the built-in touchpad is the single one udev
+# marks ID_INPUT_TOUCHPAD_INTEGRATION=internal. If that is ambiguous it does nothing.
+#
+# On Omarchy it uses Omarchy's persisted toggle (toggles/hypr/touchpad-disabled-name,
+# re-applied on every Hyprland reload) and its OSD; elsewhere it just tells Hyprland.
+# It only re-enables a disable it made itself (marker file), so a touchpad you turned
+# off yourself stays off.
+#
+#   magic-trackpad-auto            watch udev and reconcile (systemd user service)
+#   magic-trackpad-auto --once     reconcile once and exit
+#   magic-trackpad-auto --status   print what it sees
+
+set -uo pipefail
+
+# Omarchy re-applies this persisted disable on every Hyprland reload; elsewhere we skip it.
+OMARCHY_STATE="$HOME/.local/state/omarchy"
+NAME_FILE="$OMARCHY_STATE/toggles/hypr/touchpad-disabled-name"
+[[ -d $OMARCHY_STATE ]] || NAME_FILE=""
+MARKER="$HOME/.local/state/magic-trackpad-auto/owned-disable"
+
+# Prints the Hyprland name of the single internal touchpad, or nothing.
+internal_touchpad() {
+  local names=() rec
+  while IFS= read -r -d '' rec; do
+    [[ $rec == *"ID_INPUT_TOUCHPAD=1"* && $rec == *"ID_INPUT_TOUCHPAD_INTEGRATION=internal"* ]] || continue
+    local dev
+    dev=$(grep -oE 'DEVNAME=/dev/input/event[0-9]+' <<<"$rec" | head -1) || continue
+    [[ -n $dev ]] || continue
+    local f="/sys/class/input/${dev##*/}/device/name"
+    [[ -r $f ]] && names+=("$(tr '[:upper:]' '[:lower:]' <"$f" | tr ' ' '-')")
+  done < <(udevadm info --export-db --subsystem-match=input 2>/dev/null | awk 'BEGIN{RS=""; ORS="\0"} {print}')
+  [[ ${#names[@]} -eq 1 ]] && printf '%s\n' "${names[0]}"
+}
+
+# Succeeds when an Apple (USB 05ac / Bluetooth 004c) touchpad is connected.
+apple_trackpad_present() {
+  local rec
+  while IFS= read -r -d '' rec; do
+    [[ $rec == *"ID_INPUT_TOUCHPAD=1"* ]] || continue
+    local dev
+    dev=$(grep -oE 'DEVNAME=/dev/input/event[0-9]+' <<<"$rec" | head -1)
+    [[ -n $dev ]] || continue
+    local vendor
+    vendor=$(cat "/sys/class/input/${dev##*/}/device/id/vendor" 2>/dev/null)
+    [[ $vendor == 05ac || $vendor == 004c ]] && return 0
+  done < <(udevadm info --export-db --subsystem-match=input 2>/dev/null | awk 'BEGIN{RS=""; ORS="\0"} {print}')
+  return 1
+}
+
+apply() { # name enabled(true|false)
+  local q=${1//\\/\\\\}
+  q=${q//\"/\\\"}
+  # Lua config (Hyprland >= 0.55) first, then the classic keyword form.
+  hyprctl eval "hl.device({ name = \"$q\", enabled = $2 })" >/dev/null 2>&1 ||
+    hyprctl keyword "device[$1]:enabled" "$2" >/dev/null 2>&1
+}
+
+osd() {
+  if command -v omarchy-osd >/dev/null; then omarchy-osd -i touchpad -m "$1" >/dev/null 2>&1 &
+  elif command -v notify-send >/dev/null; then notify-send -t 1500 "Trackpad" "$1" >/dev/null 2>&1 &
+  fi
+}
+
+reconcile() {
+  local internal
+  internal=$(internal_touchpad)
+  if [[ -z $internal || $internal == *[[:cntrl:]]* ]]; then
+    echo "no unambiguous internal touchpad; doing nothing"
+    return
+  fi
+
+  if apple_trackpad_present; then
+    if [[ ! -f $MARKER && ( -z $NAME_FILE || ! -f $NAME_FILE ) ]]; then
+      apply "$internal" false
+      mkdir -p "$(dirname "$MARKER")"
+      if [[ -n $NAME_FILE ]]; then
+        mkdir -p "$(dirname "$NAME_FILE")"
+        printf '%s\n' "$internal" >"$NAME_FILE"
+      fi
+      : >"$MARKER"
+      echo "Magic Trackpad connected: disabled $internal"
+      osd "Built-in touchpad off (Magic Trackpad connected)"
+    fi
+  else
+    if [[ -f $MARKER ]]; then
+      rm -f "$MARKER"
+      if [[ -n $NAME_FILE && -f $NAME_FILE && $(<"$NAME_FILE") == "$internal" ]]; then
+        rm -f "$NAME_FILE"
+      fi
+      apply "$internal" true
+      echo "Magic Trackpad gone: enabled $internal"
+      osd "Built-in touchpad on"
+    fi
+  fi
+}
+
+case "${1-}" in
+  --once) reconcile ;;
+  --status)
+    echo "internal touchpad: $(internal_touchpad || true)"
+    apple_trackpad_present && echo "apple trackpad: connected" || echo "apple trackpad: not connected"
+    [[ -f $MARKER ]] && echo "disable owned by this script: yes" || echo "disable owned by this script: no"
+    [[ -n $NAME_FILE && -f $NAME_FILE ]] && echo "persisted disabled-name: $(<"$NAME_FILE")" || echo "persisted disabled-name: (none)"
+    ;;
+  "")
+    reconcile
+    # Each udev line only means "something changed"; drain the burst, then recount.
+    udevadm monitor --udev --subsystem-match=input 2>/dev/null | while IFS= read -r _; do
+      while IFS= read -r -t 1 _; do :; done
+      reconcile
+    done
+    ;;
+  *) echo "usage: $(basename "$0") [--once|--status]" >&2; exit 2 ;;
+esac

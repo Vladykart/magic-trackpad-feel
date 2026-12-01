@@ -1,0 +1,141 @@
+#!/bin/bash
+# trackpad: status and settings for the Apple Magic Trackpad + force-touchd (Force Touch daemon).
+#
+#   trackpad                         status (connection, battery, daemon, haptics, settings)
+#   trackpad force-button right|middle|none
+#   trackpad scroll-haptics on|off   force-touchd's own scroll texture (off when trackpad-feel runs)
+#   trackpad apply                   validate the user config, install it, restart the daemon
+#   trackpad undo                    go back to the previously installed config
+#   trackpad edit                    open the user config in $EDITOR, then apply
+#
+# The user config (single source of truth) is ~/.config/force-touchd/config.toml
+# (override with FORCE_TOUCHD_CONFIG). It is always validated with `force-touchd --dry-run`
+# before it is installed: an invalid config stops the daemon, and with the libinput quirk
+# in place that would mean no clicks.
+
+set -uo pipefail
+LOCAL="${FORCE_TOUCHD_CONFIG:-$HOME/.config/force-touchd/config.toml}"
+ETC="/etc/force-touch-linux/config.toml"
+BIN="$(command -v force-touchd || echo /usr/local/bin/force-touchd)"
+
+bold() { printf '\e[1m%s\e[0m\n' "$*"; }
+die() { printf '\e[31m%s\e[0m\n' "$*" >&2; exit 1; }
+
+trackpad_mac() { bluetoothctl devices 2>/dev/null | awk '/Magic Trackpad/ {print $2; exit}'; }
+
+# Set key = value inside a [section] of the user TOML (the key must already exist there).
+set_key() { # section key value
+  python3 -I - "$LOCAL" "$1" "$2" "$3" <<'EOF'
+import re, sys
+path, section, key, value = sys.argv[1:]
+lines = open(path).read().split("\n")
+cur, done = None, False
+for i, line in enumerate(lines):
+    m = re.match(r"\s*\[([^\]]+)\]\s*$", line)
+    if m:
+        cur = m.group(1)
+        continue
+    if cur == section and re.match(rf"\s*{re.escape(key)}\s*=", line):
+        comment = line.split("#", 1)[1] if "#" in line else ""
+        lines[i] = f"{key} = {value}" + (f"   #{comment}" if comment else "")
+        done = True
+        break
+if not done:
+    sys.exit(f"{section}.{key} not found in {path}")
+open(path, "w").write("\n".join(lines))
+EOF
+}
+
+get_key() { # file section key
+  python3 -I - "$1" "$2" "$3" <<'EOF'
+import re, sys
+path, section, key = sys.argv[1:]
+cur = None
+try:
+    text = open(path).read()
+except OSError:
+    sys.exit(0)
+for line in text.split("\n"):
+    m = re.match(r"\s*\[([^\]]+)\]\s*$", line)
+    if m:
+        cur = m.group(1)
+        continue
+    if cur == section:
+        m = re.match(rf"\s*{re.escape(key)}\s*=\s*([^#]+?)\s*(#.*)?$", line)
+        if m:
+            print(m.group(1).strip('"'))
+            break
+EOF
+}
+
+validate() {
+  [[ -f $LOCAL ]] || die "no user config at $LOCAL (run install.sh first)"
+  "$BIN" --config "$LOCAL" --dry-run >/dev/null 2>&1 ||
+    die "user config is INVALID (force-touchd --dry-run failed); nothing installed: $LOCAL"
+}
+
+apply() {
+  validate
+  if cmp -s "$LOCAL" "$ETC"; then echo "installed config already matches $LOCAL"; return; fi
+  echo "changes (installed -> new):"
+  diff "$ETC" "$LOCAL" | grep -E '^[<>]' | sed 's/^/  /'
+  pkexec bash -c "cp -a '$ETC' '$ETC.prev' 2>/dev/null; install -Dm644 '$LOCAL' '$ETC' && systemctl restart force-touchd" ||
+    die "install cancelled or failed"
+  sleep 2
+  systemctl is-active --quiet force-touchd && echo "applied; force-touchd restarted" ||
+    die "force-touchd is not running - run: trackpad undo"
+}
+
+undo() {
+  [[ -f $ETC.prev ]] || die "no previous config ($ETC.prev)"
+  pkexec bash -c "cp -a '$ETC' '$ETC.undo' && cp -a '$ETC.prev' '$ETC' && systemctl restart force-touchd" || die "cancelled"
+  cp "$ETC" "$LOCAL"
+  echo "restored the previous config (user copy updated too)"
+}
+
+status() {
+  bold "Magic Trackpad"
+  local mac bt usb
+  mac=$(trackpad_mac)
+  [[ -n $mac ]] && bt=$(bluetoothctl info "$mac" 2>/dev/null | awk '/Connected:/ {print $2}')
+  lsusb 2>/dev/null | grep -qiE "05ac:(0324|0265)" && usb=yes || usb=no
+  echo "  bluetooth: ${bt:-not paired}   usb cable: $usb"
+  local dev
+  for dev in $(upower -e 2>/dev/null); do
+    if upower -i "$dev" | grep -q "model:.*Magic Trackpad"; then
+      echo "  battery:   $(upower -i "$dev" | awk '/percentage/ {p=$2} /state/ {s=$2} END {print p" ("s")"}')"
+      break
+    fi
+  done
+  bold "Force Touch daemon (force-touchd)"
+  local active device force mode="?"
+  active=$(systemctl is-active force-touchd 2>/dev/null)
+  device=$(journalctl -u force-touchd -b --no-pager -o cat 2>/dev/null | grep -E '^device: ' | tail -1 | cut -d' ' -f2)
+  force=$(journalctl -u force-touchd -b --no-pager -o cat 2>/dev/null | grep -E '^force down:' | tail -1)
+  [[ $force == *"f2 53"* ]] && mode="Bluetooth (F2 haptic framing)"
+  [[ $force =~ :\ +53\ 01 ]] && mode="USB cable (split haptic interface)"
+  echo "  service:   ${active:-unknown}   device: ${device:-none}   mode: $mode"
+  bold "Haptics helper (trackpad-feel)"
+  echo "  service:   $(systemctl --user is-active trackpad-feel 2>/dev/null)   config: ~/.config/trackpad-feel/config.toml"
+  bold "Settings (installed)"
+  echo "  force click button: $(get_key "$ETC" input force_button)"
+  echo "  force-click window: $(get_key "$ETC" input pending_left_ms) ms (a firm press within this replaces the left click)"
+  echo "  daemon scroll haptics: $(get_key "$ETC" drag_haptics enabled)"
+  [[ -f $LOCAL ]] && ! cmp -s "$LOCAL" "$ETC" && echo -e "  \e[33muser config differs from the installed one - run: trackpad apply\e[0m"
+  return 0
+}
+
+case "${1-}" in
+  "" | status) status ;;
+  force-button)
+    [[ ${2-} =~ ^(left|right|middle|none)$ ]] || die "usage: trackpad force-button right|middle|none"
+    set_key input force_button "\"$2\"" && apply ;;
+  scroll-haptics)
+    case "${2-}" in on) v=true ;; off) v=false ;; *) die "usage: trackpad scroll-haptics on|off" ;; esac
+    set_key drag_haptics enabled "$v" && apply ;;
+  apply) apply ;;
+  undo) undo ;;
+  edit) "${EDITOR:-vi}" "$LOCAL" && apply ;;
+  -h | --help | help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command: $1 (see: trackpad help)" ;;
+esac
