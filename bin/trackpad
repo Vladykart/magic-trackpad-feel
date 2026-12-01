@@ -82,8 +82,11 @@ apply() {
   pkexec bash -c "cp -a '$ETC' '$ETC.prev' 2>/dev/null; install -Dm644 '$LOCAL' '$ETC' && systemctl restart force-touchd" ||
     die "install cancelled or failed"
   sleep 2
-  systemctl is-active --quiet force-touchd && echo "applied; force-touchd restarted" ||
+  if systemctl is-active --quiet force-touchd; then
+    echo "applied; force-touchd restarted"
+  else
     die "force-touchd is not running - run: trackpad undo"
+  fi
 }
 
 undo() {

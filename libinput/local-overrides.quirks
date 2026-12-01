@@ -1,0 +1,17 @@
+# magic-trackpad-feel: force-touchd (LinuxMagicForce) sends every click for the USB-C
+# Magic Trackpad through its own virtual mouse, so libinput ignores the trackpad's
+# native button events (otherwise every click arrives twice). install.sh adds this
+# section between markers; `install.sh --uninstall` removes it again.
+[Magic Trackpad USB-C over Bluetooth: clicks from force-touchd]
+MatchUdevType=touchpad
+MatchBus=bluetooth
+MatchVendor=0x004C
+MatchProduct=0x0324
+AttrEventCode=-BTN_LEFT;-BTN_RIGHT;-BTN_MIDDLE;
+
+[Magic Trackpad USB-C over USB: clicks from force-touchd]
+MatchUdevType=touchpad
+MatchBus=usb
+MatchVendor=0x05AC
+MatchProduct=0x0324
+AttrEventCode=-BTN_LEFT;-BTN_RIGHT;-BTN_MIDDLE;

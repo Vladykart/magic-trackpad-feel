@@ -1,0 +1,5 @@
+# Give the logged-in seat user read/write access to the Magic Trackpad USB-C hidraw nodes,
+# for the user-level haptics helper ~/.local/bin/trackpad-feel. Must sort before
+# 73-seat-late.rules (where uaccess ACLs are applied).
+SUBSYSTEM=="hidraw", KERNELS=="0005:004C:0324.*", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNELS=="0003:05AC:0324.*", TAG+="uaccess"

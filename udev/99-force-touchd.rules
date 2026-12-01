@@ -1,0 +1,7 @@
+# force-touchd follows the USB-C Magic Trackpad between Bluetooth and the USB cable.
+# Clicks come only from force-touchd (libinput quirk), so restart it at once on every change.
+# Bluetooth connected, or cable plugged in:
+ACTION=="add", SUBSYSTEM=="hidraw", KERNELS=="0005:004C:0324.*", RUN+="/usr/bin/systemctl --no-block restart force-touchd.service"
+ACTION=="add", SUBSYSTEM=="hidraw", KERNELS=="0003:05AC:0324.*", RUN+="/usr/bin/systemctl --no-block restart force-touchd.service"
+# Cable unplugged (Bluetooth may still be connected):
+ACTION=="remove", SUBSYSTEM=="hid", KERNEL=="0003:05AC:0324.*", RUN+="/usr/bin/systemctl --no-block restart force-touchd.service"

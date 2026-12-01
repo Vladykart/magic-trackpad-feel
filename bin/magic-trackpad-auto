@@ -14,6 +14,7 @@
 #   magic-trackpad-auto            watch udev and reconcile (systemd user service)
 #   magic-trackpad-auto --once     reconcile once and exit
 #   magic-trackpad-auto --status   print what it sees
+#   magic-trackpad-auto --release  undo a disable this script made (used by uninstall)
 
 set -uo pipefail
 
@@ -99,8 +100,21 @@ reconcile() {
   fi
 }
 
+release() {
+  [[ -f $MARKER ]] || { echo "nothing to release"; return 0; }
+  local internal
+  internal=$(internal_touchpad)
+  rm -f "$MARKER"
+  if [[ -n $internal ]]; then
+    [[ -n $NAME_FILE && -f $NAME_FILE && $(<"$NAME_FILE") == "$internal" ]] && rm -f "$NAME_FILE"
+    apply "$internal" true
+    echo "enabled $internal"
+  fi
+}
+
 case "${1-}" in
   --once) reconcile ;;
+  --release) release ;;
   --status)
     echo "internal touchpad: $(internal_touchpad || true)"
     apple_trackpad_present && echo "apple trackpad: connected" || echo "apple trackpad: not connected"
@@ -115,5 +129,5 @@ case "${1-}" in
       reconcile
     done
     ;;
-  *) echo "usage: $(basename "$0") [--once|--status]" >&2; exit 2 ;;
+  *) echo "usage: $(basename "$0") [--once|--status|--release]" >&2; exit 2 ;;
 esac
